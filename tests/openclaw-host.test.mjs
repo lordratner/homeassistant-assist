@@ -17,7 +17,9 @@ test("host rejects conflicting locked model before dispatch and leaves session p
     inspectSession: async () => target,
     api: { runtime: {
       agent: { session: { runWithWorkAdmission: async (_options, run) => run(new AbortController().signal), getSessionEntry: () => entry } },
-      channel: { inbound: { dispatch: async () => { dispatches++; } } },
+      channel: { inbound: { dispatchReply: async () => { dispatches++; } },
+        session: { recordInboundSession: async () => {} },
+        reply: { dispatchReplyWithBufferedBlockDispatcher: async () => {} } },
     } },
   });
   await assert.rejects(host.runTurn({ target, principal: "client", conversationId: "ha-chat", text: "Do not run",
@@ -38,7 +40,7 @@ test("voice clarification reaches result and terminal; next answer resets and fa
     inspectSession: async () => target, context: () => ({}),
     api: { runtime: {
       agent: { session: { runWithWorkAdmission: async (_options, run) => run(new AbortController().signal), getSessionEntry: () => ({}) } },
-      channel: { inbound: { dispatch: async ({ ctxPayload, delivery }) => {
+      channel: { inbound: { dispatchReply: async ({ ctxPayload, delivery }) => {
         capturedContext = { agentId: "fixture", sessionKey: target.key, sessionId: target.sessionId,
           toolBindings: ctxPayload.GatewayRunToolBindings };
         assert.ok(capturedContext.toolBindings[CONTINUATION_BINDING]);
@@ -46,7 +48,9 @@ test("voice clarification reaches result and terminal; next answer resets and fa
         if (mode !== "answer") await capturedTool.execute("decision", { continue_conversation: true });
         if (mode === "fail") throw Error("dispatch failed");
         await delivery.deliver({ text: mode === "clarify" ? "Which room?" : "Done." }, { kind: "final" });
-      } } },
+      } },
+        session: { recordInboundSession: async () => {} },
+        reply: { dispatchReplyWithBufferedBlockDispatcher: async () => {} } },
     } },
   });
   const args = { target, principal: "client", conversationId: "ha-chat", text: "test",

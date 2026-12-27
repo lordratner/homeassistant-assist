@@ -369,8 +369,14 @@ export class OpenClawHost {
       sessionKey: target.key, sessionId: target.sessionId, runId, principal, requestId, signal, emit }) : null;
     let continuationLease;
     try {
-      await this.api.runtime.agent.session.runWithWorkAdmission({ storePath: this.storePath,
-        sessionKey: target.key, signal }, async (lifecycleSignal) => {
+      // OC 2026.12: do not wrap the dispatch in runWithWorkAdmission. The
+      // channel-inbound dispatch path now owns per-session turn admission
+      // itself (admitReplyTurn -> beginSessionEffect); an outer plugin-held
+      // session work admission makes that inner admission wait for this
+      // turn's own outer effect, deadlocking every turn at
+      // reply.admit_dispatch. Session freshness and model-lock checks stay;
+      // per-session serialization is the session controller's job now.
+      {
         timing?.mark("work_admitted");
         const current = await this.inspectSession(this.profile.agentId, target.key);
         if (!current || current.sessionId !== target.sessionId) throw new JobError("session_changed");
@@ -380,25 +386,39 @@ export class OpenClawHost {
             ((entry.providerOverride ?? entry.modelProvider) !== model.provider || (entry.modelOverride ?? entry.model) !== model.id))
           throw new JobError("session_model_locked");
         timing?.mark("session_ready");
-        const turnSignal = AbortSignal.any([signal, replyOptions.abortSignal, lifecycleSignal]);
+        const turnSignal = AbortSignal.any([signal, replyOptions.abortSignal]);
         continuationLease = this.continuation.open({ agentId: this.profile.agentId,
           sessionKey: target.key, sessionId: target.sessionId, runId, signal: turnSignal });
         timing?.mark("dispatch_started");
-        await this.api.runtime.channel.inbound.dispatch({ cfg: this.cfg, channel: "openclaw-home-assistant",
-          route: { agentId: this.profile.agentId, sessionKey: target.key },
+        // OC 2026.12 channel-inbound SDK: dispatch this assembled inbound
+        // reply through the supported compatibility boundary
+        // (runtime.channel.inbound.dispatchReply, i.e.
+        // dispatchChannelInboundReply). The raw routed dispatch
+        // (inbound.dispatch) now requires reply-source input and turn
+        // adoption machinery that a real channel's ingress layer builds; a
+        // synthetic plugin channel has none, and its turns hang at the
+        // session controller's injection phase on 2026.12.
+        await this.api.runtime.channel.inbound.dispatchReply({
+          cfg: this.cfg, channel: "openclaw-home-assistant",
+          agentId: this.profile.agentId, routeSessionKey: target.key, storePath: this.storePath,
           ctxPayload: { ...this.context(target.key, text, principal, conversationId, runId, reference),
             GatewayRunToolBindings: { [CONTINUATION_BINDING]: continuationLease.token,
-              ...(assistLease ? { [ASSIST_BINDING]: assistLease.token } : {}) } }, messageId: runId,
+              ...(assistLease ? { [ASSIST_BINDING]: assistLease.token } : {}) } },
+          messageId: runId,
+          recordInboundSession: this.api.runtime.channel.session.recordInboundSession,
+          dispatchReplyWithBufferedBlockDispatcher: this.api.runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher,
           delivery: { deliver: (payload, info) => projection.final(payload, info) },
+          replyPipeline: {},
           replyOptions: { ...replyOptions,
             abortSignal: turnSignal,
             preserveProgressCallbackStartOrder: true, suppressDefaultToolProgressMessages: true,
             onPartialReply: (payload) => projection.partial(payload),
             onAssistantMessageStart: () => projection.start(),
           },
+          record: { onRecordError: () => {} },
         });
         timing?.mark("dispatch_completed");
-      });
+      }
       signal.throwIfAborted();
       const result = await projection.result({ continueConversation: continuationLease?.continuing() });
       if (projection.errorReply) {
